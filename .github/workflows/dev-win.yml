@@ -1,0 +1,143 @@
+name: AyuGram dev Windows x64
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '27 3 * * *'
+
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ayugram-dev-x64
+  cancel-in-progress: false
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - id: resolve
+        name: Resolve upstream dev and check existing builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api repos/AyuGram/AyuGramDesktop/commits/dev --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "Source [dev @$sha](https://github.com/AyuGram/AyuGramDesktop/commit/$sha)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=AyuGram-dev-x64-$sha" --jq '[.artifacts[] | select(.expired == false)] | length')
+            if (( found > 0 )); then
+              echo "Already built" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: source
+    if: needs.source.outputs.sha != ''
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: '0'
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - name: Configure Git for dependency patches
+        run: |
+          git config --global core.longpaths true
+          git config --global core.autocrlf false
+          git config --global user.name "GitHub Actions"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - uses: actions/checkout@v7
+        with:
+          repository: AyuGram/AyuGramDesktop
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+          submodules: recursive
+          path: tdesktop
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.10'
+      - name: Set up MSVC 14.44 and SDK 26100
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC 14.44 missing' }
+          "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
+          Get-PSDrive -PSProvider FileSystem
+          New-Item -ItemType Directory -Force ThirdParty,Libraries
+      - name: Restore dependency files
+        uses: actions/cache/restore@v6
+        id: libs
+        with:
+          key: win64-v1-${{ hashFiles('tdesktop/Telegram/build/prepare/**', 'tdesktop/Telegram/build/qt_version.py') }}
+          path: |
+            Libraries
+            ThirdParty
+            !**/.git
+            !**/*.obj
+            !**/*.pdb
+            !Libraries/win64/qt_*
+      - name: Limit the static Qt build to Release on hosted runners
+        if: steps.libs.outputs.cache-hit != 'true'
+        run: |
+          $file = 'tdesktop/Telegram/build/prepare/prepare.py'
+          $source = Get-Content $file -Raw
+          $start = $source.IndexOf("stage('qt_'")
+          $end = $source.IndexOf("stage('tg_owt'")
+          if ($start -lt 0 -or $end -le $start) { throw 'Review Qt preparation changes' }
+          $qt = $source.Substring($start, $end - $start)
+          $release = $qt.Replace('SET CONFIGURATIONS=-debug-and-release', 'SET CONFIGURATIONS=-release')
+          $release = $release -replace '(?m)^    cmake --(build|install) \. --config Debug\r?$', ''
+          $release = $release -replace '(?m)^        -force-debug-info \^\r?\n', ''
+          Set-Content $file ($source.Replace($qt, $release)) -NoNewline -Encoding utf8
+      - name: Build libraries and static Qt
+        if: steps.libs.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent || exit /b 1
+      - name: Save libraries before application compilation
+        if: steps.libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.libs.outputs.cache-primary-key }}
+          path: |
+            Libraries
+            ThirdParty
+            !**/.git
+            !**/*.obj
+            !**/*.pdb
+            !Libraries/win64/qt_*
+      - name: Read public build parameters from upstream instructions
+        run: |
+          $guide = Get-Content tdesktop/docs/building-win.md -Raw
+          if ($guide -notmatch 'TDESKTOP_API_ID=(\d+) -D TDESKTOP_API_HASH=([0-9a-f]{32})') { throw 'Review updated build instructions' }
+          "APP_ID=$($Matches[1])" >> $env:GITHUB_ENV
+          "APP_HASH=$($Matches[2])" >> $env:GITHUB_ENV
+      - name: Build portable AyuGram
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          cd tdesktop\Telegram
+          call configure.bat -G "Ninja Multi-Config" -D CMAKE_CONFIGURATION_TYPES=Release -D TDESKTOP_API_ID=%APP_ID% -D TDESKTOP_API_HASH=%APP_HASH% -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON || exit /b 1
+          cmake --build ..\out --config Release --target Telegram --parallel 3
+      - name: Check x64 executable and record checksum
+        run: |
+          $exe = Get-Item tdesktop/out/Release/AyuGram.exe
+          $reader = [IO.BinaryReader]::new($exe.OpenRead())
+          try {
+            if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing MZ' }
+            $reader.BaseStream.Position = 60
+            $reader.BaseStream.Position = $reader.ReadInt32()
+            if ($reader.ReadUInt32() -ne 17744 -or $reader.ReadUInt16() -ne 34404) { throw 'Invalid x64 PE' }
+          } finally { $reader.Dispose() }
+          $hash = (Get-FileHash $exe.FullName).Hash
+          "SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: AyuGram-dev-x64-${{ needs.source.outputs.sha }}
+          path: tdesktop/out/Release/AyuGram.exe
+          if-no-files-found: error
+          retention-days: 30
