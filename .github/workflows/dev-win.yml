@@ -41,6 +41,8 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 360
     env:
+      # The standalone Breakpad symbol exporter needs ATL and isn't used by AyuGram.
+      SKIP_DUMPSYMS: '1'
       CARGO_INCREMENTAL: '0'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
     steps:
@@ -67,21 +69,13 @@ jobs:
           "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
           Get-PSDrive -PSProvider FileSystem
           New-Item -ItemType Directory -Force ThirdParty,Libraries
-      - name: Restore dependency files
-        uses: actions/cache/restore@v6
-        id: libs
-        with:
-          key: win64-v1-${{ hashFiles('tdesktop/Telegram/build/prepare/**', 'tdesktop/Telegram/build/qt_version.py') }}
-          path: |
-            Libraries
-            ThirdParty
-            !**/.git
-            !**/*.obj
-            !**/*.pdb
-            !Libraries/win64/qt_*
       - name: Limit the static Qt build to Release on hosted runners
-        if: steps.libs.outputs.cache-hit != 'true'
+        id: deps
         run: |
+          "key=win64-v2-${{ hashFiles('tdesktop/Telegram/build/prepare/**', 'tdesktop/Telegram/build/qt_version.py', 'tdesktop/cmake/external/angle/qt.cmake') }}" >> $env:GITHUB_OUTPUT
+          $qtVersion = python -c "import sys,os; sys.path.insert(0,'tdesktop/Telegram/build'); import qt_version; assert qt_version.resolve('x64'); print(os.environ['QT'])"
+          if ($qtVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected Qt version' }
+          "QT_STAGE=qt_$qtVersion" >> $env:GITHUB_ENV
           $file = 'tdesktop/Telegram/build/prepare/prepare.py'
           $source = Get-Content $file -Raw
           $start = $source.IndexOf("stage('qt_'")
@@ -92,27 +86,134 @@ jobs:
           $release = $release -replace '(?m)^    cmake --(build|install) \. --config Debug\r?$', ''
           $release = $release -replace '(?m)^        -force-debug-info \^\r?\n', ''
           Set-Content $file ($source.Replace($qt, $release)) -NoNewline -Encoding utf8
-      - name: Build libraries and static Qt
-        if: steps.libs.outputs.cache-hit != 'true'
-        env:
-          # Breakpad's standalone symbol exporter requires ATL and is unused by AyuGram.
-          SKIP_DUMPSYMS: '1'
+      - name: Restore build tools and patches
+        uses: actions/cache/restore@v6
+        id: tools
+        with:
+          key: ${{ steps.deps.outputs.key }}-tools
+          path: &tools |
+            ThirdParty
+            Libraries/win64/patches
+            !**/.git
+      - name: Build build tools and patches
+        if: steps.tools.outputs.cache-hit != 'true'
         shell: cmd
         run: |
           call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
-          call tdesktop\Telegram\build\prepare\win.bat silent || exit /b 1
-      - name: Save libraries before application compilation
-        if: steps.libs.outputs.cache-hit != 'true'
+          call tdesktop\Telegram\build\prepare\win.bat silent patches msys64 python NuGet jom gyp rust || exit /b 1
+      - name: Save build tools and patches
+        if: steps.tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          key: ${{ steps.libs.outputs.cache-primary-key }}
-          path: |
-            Libraries
-            ThirdParty
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+          path: *tools
+      - name: Restore Rust library
+        uses: actions/cache/restore@v6
+        id: rust
+        with:
+          key: ${{ steps.deps.outputs.key }}-rust
+          path: &rust |
+            Libraries/win64/tdesktop_rust/out
+      - name: Prepare Rust sources
+        if: steps.rust.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent tlottie wallet-engine tinyasr tinylid tmath tmarkdown || exit /b 1
+      - name: Replace withdrawn serde pin in the temporary wallet-engine checkout
+        if: steps.rust.outputs.cache-hit != 'true'
+        run: |
+          $file = 'Libraries/win64/wallet-engine/Cargo.toml'
+          $manifest = Get-Content $file -Raw
+          $fixed = $manifest -replace '(?m)^(serde\s*=\s*\{\s*version\s*=\s*)"=1\.0\.229"', '$1"=1.0.230"'
+          if ($fixed -ne $manifest) {
+            Set-Content $file $fixed -Encoding utf8 -NoNewline
+            Write-Host 'Using serde 1.0.230 for wallet-engine'
+          }
+      - name: Build Rust library
+        if: steps.rust.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent tdesktop_rust || exit /b 1
+      - name: Save Rust library
+        if: steps.rust.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.rust.outputs.cache-primary-key }}
+          path: *rust
+      - name: Restore native libraries through ANGLE
+        uses: actions/cache/restore@v6
+        id: native
+        with:
+          key: ${{ steps.deps.outputs.key }}-native
+          path: &native |
+            Libraries/win64
+            !Libraries/win64/patches
+            !Libraries/win64/tdesktop_rust
+            !Libraries/win64/tlottie
+            !Libraries/win64/wallet-engine
+            !Libraries/win64/tinyasr
+            !Libraries/win64/tinylid
+            !Libraries/win64/tmath
+            !Libraries/win64/tmarkdown
             !**/.git
             !**/*.obj
             !**/*.pdb
-            !Libraries/win64/qt_*
+      - name: Build native libraries through ANGLE
+        if: steps.native.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent lzma zlib mozjpeg openssl3 opus rnnoise gas-preprocessor dav1d openh264 libavif libwebp libjxl libvpx liblcms2 nv-codec-headers regex ffmpeg libheif openal-soft breakpad qt6_windows7 tg_angle || exit /b 1
+      - name: Save native libraries through ANGLE
+        if: steps.native.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.native.outputs.cache-primary-key }}
+          path: *native
+      - name: Restore static Qt
+        uses: actions/cache/restore@v6
+        id: qt
+        with:
+          key: ${{ steps.deps.outputs.key }}-qt
+          path: &qt |
+            Libraries/win64/Qt-*
+      - name: Build static Qt
+        if: steps.qt.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent %QT_STAGE% || exit /b 1
+      - name: Save static Qt
+        if: steps.qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.qt.outputs.cache-primary-key }}
+          path: *qt
+      - name: Restore WebRTC and tde2e
+        uses: actions/cache/restore@v6
+        id: media
+        with:
+          key: ${{ steps.deps.outputs.key }}-media
+          path: &media |
+            Libraries/win64/tg_owt
+            Libraries/win64/tde2e
+            !**/.git
+            !**/*.obj
+            !**/*.pdb
+      - name: Build WebRTC and tde2e
+        if: steps.media.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent tg_owt tde2e || exit /b 1
+      - name: Save WebRTC and tde2e
+        if: steps.media.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.media.outputs.cache-primary-key }}
+          path: *media
       - name: Read public build parameters from upstream instructions
         run: |
           $guide = Get-Content tdesktop/docs/building-win.md -Raw
