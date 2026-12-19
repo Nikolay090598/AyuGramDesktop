@@ -220,16 +220,30 @@ jobs:
           if ($guide -notmatch 'TDESKTOP_API_ID=(\d+) -D TDESKTOP_API_HASH=([0-9a-f]{32})') { throw 'Review updated build instructions' }
           "APP_ID=$($Matches[1])" >> $env:GITHUB_ENV
           "APP_HASH=$($Matches[2])" >> $env:GITHUB_ENV
-      - name: Build portable AyuGram
+      - name: Configure Release without embedded debug data or linker PDB
         shell: cmd
         run: |
           call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
           cd tdesktop\Telegram
-          call configure.bat -G "Ninja Multi-Config" -D CMAKE_CONFIGURATION_TYPES=Release -D TDESKTOP_API_ID=%APP_ID% -D TDESKTOP_API_HASH=%APP_HASH% -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON || exit /b 1
-          cmake --build ..\out --config Release --target Telegram --parallel 3
+          call configure.bat -G "Ninja Multi-Config" -D CMAKE_CONFIGURATION_TYPES=Release -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT:STRING= -D TDESKTOP_API_ID=%APP_ID% -D TDESKTOP_API_HASH=%APP_HASH% -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON || exit /b 1
+      - name: Verify linker memory settings
+        run: |
+          $commands = ninja -C tdesktop/out -f build-Release.ninja -t commands Telegram
+          if ($LASTEXITCODE) { throw 'Cannot inspect generated Ninja commands' }
+          $link = $commands | Where-Object { $_ -match '/out:"?[^ ]*AyuGram\.exe' }
+          if (!$link -or !($link -match '/DEBUG:NONE\b') -or ($link -match '/DEBUG(?:\s|:FULL|:FASTLINK)')) {
+            throw 'Expected AyuGram.exe to link with /DEBUG:NONE'
+          }
+          Write-Host 'AyuGram.exe linker confirmed /DEBUG:NONE'
+      - name: Build portable AyuGram
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          cmake --build tdesktop\out --config Release --target Telegram --parallel 3
       - name: Check x64 executable and record checksum
         run: |
           $exe = Get-Item tdesktop/out/Release/AyuGram.exe
+          Get-Item tdesktop/out/Release/modules/x64/TelegramWidgetHelper.exe,tdesktop/out/Release/modules/x64/d3d/d3dcompiler_47.dll -ErrorAction Stop
           $reader = [IO.BinaryReader]::new($exe.OpenRead())
           try {
             if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing MZ' }
@@ -242,6 +256,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: AyuGram-dev-x64-${{ needs.source.outputs.sha }}
-          path: tdesktop/out/Release/AyuGram.exe
+          path: |
+            tdesktop/out/Release/AyuGram.exe
+            tdesktop/out/Release/modules/x64/TelegramWidgetHelper.exe
+            tdesktop/out/Release/modules/x64/d3d/d3dcompiler_47.dll
           if-no-files-found: error
           retention-days: 30
