@@ -94,6 +94,9 @@ jobs:
           Set-Content $file ($source.Replace($qt, $release)) -NoNewline -Encoding utf8
       - name: Build libraries and static Qt
         if: steps.libs.outputs.cache-hit != 'true'
+        env:
+          # Breakpad's standalone symbol exporter requires ATL and is unused by AyuGram.
+          SKIP_DUMPSYMS: '1'
         shell: cmd
         run: |
           call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
