@@ -286,10 +286,19 @@ jobs:
           digest-mismatch: error
       - &extract_base
         name: Extract libraries
-        shell: bash
+        # Match actions/cache on Windows. Some links precede their targets in tar.
+        env: &tar_env
+          MSYS: winsymlinks:nativestrict
+        shell: pwsh
         run: |
-          set -euo pipefail
-          zstd -dc libraries.tar.zst | tar -xf -
+          & "$env:ProgramFiles\Git\usr\bin\tar.exe" --use-compress-program=zstd -xf libraries.tar.zst
+          if ($LASTEXITCODE) { throw 'Library extraction failed' }
+          $env:RUSTUP_HOME = "$env:GITHUB_WORKSPACE\ThirdParty\rust\rustup"
+          $env:CARGO_HOME = "$env:GITHUB_WORKSPACE\ThirdParty\rust\cargo"
+          & "$env:CARGO_HOME\bin\cargo.exe" --version
+          if ($LASTEXITCODE) { throw 'Cargo verification failed' }
+          & "$env:CARGO_HOME\bin\rustc.exe" --version
+          if ($LASTEXITCODE) { throw 'Rust compiler verification failed' }
       - name: Restore static Qt
         uses: actions/cache/restore@v6
         id: qt
@@ -368,10 +377,11 @@ jobs:
           name: internal-frameworks
           digest-mismatch: error
       - name: Extract frameworks
-        shell: bash
+        env: *tar_env
+        shell: pwsh
         run: |
-          set -euo pipefail
-          zstd -dc frameworks.tar.zst | tar -xf -
+          & "$env:ProgramFiles\Git\usr\bin\tar.exe" --use-compress-program=zstd -xf frameworks.tar.zst
+          if ($LASTEXITCODE) { throw 'Framework extraction failed' }
       - name: Verify that Qt ignores timestamps but preserves resource changes
         shell: pwsh
         run: |
