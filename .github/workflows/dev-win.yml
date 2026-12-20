@@ -1,11 +1,14 @@
-name: AyuGram dev Windows x64
+name: AyuGram Windows x64
+run-name: AyuGram · ${{ inputs.channel || 'dev' }} · Windows x64 Release
 on:
   workflow_dispatch:
     inputs:
-      compiler_cache:
-        description: Reuse C/C++ compilation results with sccache
-        type: boolean
-        default: true
+      channel:
+        description: 'Версия (dev — свежие изменения, stable — последний стабильный релиз)'
+        type: choice
+        required: true
+        default: dev
+        options: [dev, stable]
   schedule:
     - cron: '27 3 * * *'
 
@@ -13,7 +16,7 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: ayugram-dev-x64
+  group: ayugram-${{ inputs.channel || 'dev' }}-x64
   cancel-in-progress: false
 
 jobs:
@@ -21,16 +24,30 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
+      label: ${{ steps.resolve.outputs.label }}
+      cache: ${{ steps.resolve.outputs.cache }}
     steps:
       - id: resolve
-        name: Resolve upstream dev and check existing builds
+        name: Resolve upstream commit and check existing builds
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel || 'dev' }}
         run: |
           set -euo pipefail
-          sha=$(gh api repos/AyuGram/AyuGramDesktop/commits/dev --jq .sha)
+          ref=dev
+          label=dev
+          cache=msvc1444-x64-v1
+          if [[ "$CHANNEL" == stable ]]; then
+            ref=$(gh api repos/AyuGram/AyuGramDesktop/releases/latest --jq .tag_name)
+            [[ "$ref" =~ ^v?[0-9]+([.][0-9]+)+$ ]]
+            label="stable-$ref"
+            cache=stable-msvc1444-x64-v1
+          fi
+          sha=$(gh api "repos/AyuGram/AyuGramDesktop/commits/$ref" --jq .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          echo "Source [dev @$sha](https://github.com/AyuGram/AyuGramDesktop/commit/$sha)" >> "$GITHUB_STEP_SUMMARY"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "cache=$cache" >> "$GITHUB_OUTPUT"
+          echo "Source [$label @$sha](https://github.com/AyuGram/AyuGramDesktop/commit/$sha)" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
             found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=AyuGram-dev-x64-$sha" --jq '[.artifacts[] | select(.expired == false)] | length')
             if (( found > 0 )); then
@@ -78,11 +95,19 @@ jobs:
         id: deps
         run: |
           "key=win64-v2-${{ hashFiles('tdesktop/Telegram/build/prepare/**', 'tdesktop/Telegram/build/qt_version.py', 'tdesktop/cmake/external/angle/qt.cmake') }}" >> $env:GITHUB_OUTPUT
-          $qtVersion = python -c "import sys,os; sys.path.insert(0,'tdesktop/Telegram/build'); import qt_version; assert qt_version.resolve('x64'); print(os.environ['QT'])"
+          $qtVersion = python -c "import sys,os; sys.path.insert(0,'tdesktop/Telegram/build'); import qt_version; assert qt_version.resolve('x64'); print(os.environ['QT'])" | Select-Object -Last 1
           if ($qtVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected Qt version' }
           "QT_STAGE=qt_$qtVersion" >> $env:GITHUB_ENV
           $file = 'tdesktop/Telegram/build/prepare/prepare.py'
           $source = Get-Content $file -Raw
+          if ($qtVersion.StartsWith('5.')) {
+            # Legacy releases have tlottie instead of the combined Rust library.
+            "QT5=true" >> $env:GITHUB_ENV
+            "EXTRA_NATIVE=libde265 ada" >> $env:GITHUB_ENV
+            $source = $source -replace '(?m)^    msbuild -m dump_syms\.vcxproj .*$', '    rem Optional ATL symbol exporter skipped'
+          } else {
+            "EXTRA_NATIVE=qt6_windows7" >> $env:GITHUB_ENV
+          }
           $start = $source.IndexOf("stage('qt_'")
           $end = $source.IndexOf("stage('tg_owt'")
           if ($start -lt 0 -or $end -le $start) { throw 'Review Qt preparation changes' }
@@ -100,7 +125,7 @@ jobs:
             ThirdParty
             Libraries/win64/patches
             !**/.git
-      - name: Build build tools and patches
+      - name: Prepare build tools and patches
         if: steps.tools.outputs.cache-hit != 'true'
         shell: cmd
         run: |
@@ -118,15 +143,21 @@ jobs:
         with:
           key: ${{ steps.deps.outputs.key }}-rust
           path: &rust |
-            Libraries/win64/tdesktop_rust/out
+            Libraries/win64/${{ env.QT5 == 'true' && 'tlottie' || 'tdesktop_rust' }}/out
+      - name: Build legacy tlottie
+        if: env.QT5 == 'true' && steps.rust.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent tlottie || exit /b 1
       - name: Prepare Rust sources
-        if: steps.rust.outputs.cache-hit != 'true'
+        if: env.QT5 != 'true' && steps.rust.outputs.cache-hit != 'true'
         shell: cmd
         run: |
           call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
           call tdesktop\Telegram\build\prepare\win.bat silent tlottie wallet-engine tinyasr tinylid tmath tmarkdown || exit /b 1
       - name: Replace withdrawn serde pin in the temporary wallet-engine checkout
-        if: steps.rust.outputs.cache-hit != 'true'
+        if: env.QT5 != 'true' && steps.rust.outputs.cache-hit != 'true'
         run: |
           $file = 'Libraries/win64/wallet-engine/Cargo.toml'
           $manifest = Get-Content $file -Raw
@@ -136,7 +167,7 @@ jobs:
             Write-Host 'Using serde 1.0.230 for wallet-engine'
           }
       - name: Build Rust library
-        if: steps.rust.outputs.cache-hit != 'true'
+        if: env.QT5 != 'true' && steps.rust.outputs.cache-hit != 'true'
         shell: cmd
         run: |
           call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
@@ -170,7 +201,7 @@ jobs:
         shell: cmd
         run: |
           call "%VCVARS%" 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
-          call tdesktop\Telegram\build\prepare\win.bat silent lzma zlib mozjpeg openssl3 opus rnnoise gas-preprocessor dav1d openh264 libavif libwebp libjxl libvpx liblcms2 nv-codec-headers regex ffmpeg libheif openal-soft breakpad qt6_windows7 tg_angle || exit /b 1
+          call tdesktop\Telegram\build\prepare\win.bat silent lzma zlib mozjpeg openssl3 opus rnnoise gas-preprocessor dav1d openh264 libavif libwebp libjxl libvpx liblcms2 nv-codec-headers regex ffmpeg libheif openal-soft breakpad %EXTRA_NATIVE% tg_angle || exit /b 1
       - name: Save native libraries through ANGLE
         if: steps.native.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -249,21 +280,20 @@ jobs:
           "APP_ID=$($Matches[1])" >> $env:GITHUB_ENV
           "APP_HASH=$($Matches[2])" >> $env:GITHUB_ENV
       - name: Install sccache
-        if: github.event_name == 'schedule' || inputs.compiler_cache
         id: sccache
         continue-on-error: true
         uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
         with:
           version: v0.22.0
-      - name: Restore compiler cache across dev commits
+      - name: Restore compiler cache for the selected channel
         if: steps.sccache.outcome == 'success'
         id: objects
         uses: actions/cache/restore@v6
         with:
           path: .sccache
-          key: msvc1444-x64-v1-${{ needs.source.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ needs.source.outputs.cache }}-${{ needs.source.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            msvc1444-x64-v1-
+            ${{ needs.source.outputs.cache }}-
       - name: Configure compiler cache for the application only
         if: steps.sccache.outcome == 'success'
         run: |
@@ -272,7 +302,8 @@ jobs:
           "SCCACHE_IDLE_TIMEOUT=0" >> $env:GITHUB_ENV
           # MSVC /Yu and /Fp bypass sccache. Keep CMake's forced includes.
           @'
-          if(MSVC)
+          # Keep native PCH on legacy Qt 5 builds to fit the runner time limit.
+          if(MSVC AND NOT DEFINED ENV{QT5})
             set(CMAKE_CXX_COMPILE_OPTIONS_USE_PCH "/FI<PCH_HEADER>")
           endif()
           '@ | Set-Content tdesktop/ci-cache.cmake -Encoding utf8
@@ -313,7 +344,7 @@ jobs:
           sccache --show-stats | Tee-Object -Variable stats
           $stats >> $env:GITHUB_STEP_SUMMARY
           '~~~' >> $env:GITHUB_STEP_SUMMARY
-      - name: Save compiled objects for the next dev revision
+      - name: Save compiled objects for the next revision
         if: "!cancelled() && steps.sccache.outcome == 'success' && (steps.compile.outcome == 'success' || steps.compile.outcome == 'failure')"
         continue-on-error: true
         uses: actions/cache/save@v6
@@ -323,7 +354,10 @@ jobs:
       - name: Check x64 executable and record checksum
         run: |
           $exe = Get-Item tdesktop/out/Release/AyuGram.exe
-          Get-Item tdesktop/out/Release/modules/x64/TelegramWidgetHelper.exe,tdesktop/out/Release/modules/x64/d3d/d3dcompiler_47.dll -ErrorAction Stop
+          Get-Item tdesktop/out/Release/modules/x64/d3d/d3dcompiler_47.dll -ErrorAction Stop
+          if (Test-Path tdesktop/Telegram/cmake/telegram_widget_helper.cmake) {
+            Get-Item tdesktop/out/Release/modules/x64/TelegramWidgetHelper.exe -ErrorAction Stop
+          }
           $reader = [IO.BinaryReader]::new($exe.OpenRead())
           try {
             if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Missing MZ' }
@@ -335,7 +369,7 @@ jobs:
           "SHA256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v7
         with:
-          name: AyuGram-dev-x64-${{ needs.source.outputs.sha }}
+          name: AyuGram-${{ needs.source.outputs.label }}-x64-${{ needs.source.outputs.sha }}
           path: |
             tdesktop/out/Release/AyuGram.exe
             tdesktop/out/Release/modules/x64/TelegramWidgetHelper.exe
