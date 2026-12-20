@@ -84,41 +84,47 @@ jobs:
           key: built-dev-x64-v1-${{ steps.resolve.outputs.sha }}
           path: .built-dev-sha
 
-  windows:
+  libraries:
+    name: 1 · Windows tools, Rust and libraries
     needs: source
     if: needs.source.outputs.sha != ''
     runs-on: windows-2025
     timeout-minutes: 360
-    env:
+    env: &build_env
       # The standalone Breakpad symbol exporter needs ATL and isn't used by AyuGram.
       SKIP_DUMPSYMS: '1'
       CARGO_INCREMENTAL: '0'
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
     steps:
-      - name: Configure Git for dependency patches
+      - &git_setup
+        name: Configure Git for dependency patches
         run: |
           git config --global core.longpaths true
           git config --global core.autocrlf false
           git config --global user.name "GitHub Actions"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      - uses: actions/checkout@v7
+      - &checkout_source
+        uses: actions/checkout@v7
         with:
           repository: AyuGram/AyuGramDesktop
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
           submodules: recursive
           path: tdesktop
-      - uses: actions/setup-python@v6
+      - &python_setup
+        uses: actions/setup-python@v6
         with:
           python-version: '3.10'
-      - name: Set up MSVC 14.44 and SDK 26100
+      - &msvc_setup
+        name: Set up MSVC 14.44 and SDK 26100
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath
           if (!$vs) { throw 'MSVC 14.44 missing' }
           "VCVARS=$vs\VC\Auxiliary\Build\vcvars64.bat" >> $env:GITHUB_ENV
           Get-PSDrive -PSProvider FileSystem
           New-Item -ItemType Directory -Force ThirdParty,Libraries
-      - name: Limit the static Qt build to Release on hosted runners
+      - &prepare_source
+        name: Limit the static Qt build to Release on hosted runners
         id: deps
         run: |
           "key=win64-v2-${{ hashFiles('tdesktop/Telegram/build/prepare/**', 'tdesktop/Telegram/build/qt_version.py', 'tdesktop/cmake/external/angle/qt.cmake') }}" >> $env:GITHUB_OUTPUT
@@ -239,6 +245,51 @@ jobs:
         with:
           key: ${{ steps.native.outputs.cache-primary-key }}
           path: *native
+      - name: Pack libraries for this workflow run
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --exclude=.git --exclude='*.obj' --exclude='*.pdb' \
+            --exclude='Libraries/win64/tdesktop_rust/target' \
+            --exclude='Libraries/win64/tlottie/target' \
+            --exclude='Libraries/win64/wallet-engine' \
+            --exclude='Libraries/win64/tinyasr' --exclude='Libraries/win64/tinylid' \
+            --exclude='Libraries/win64/tmath' --exclude='Libraries/win64/tmarkdown' \
+            -cf - ThirdParty Libraries/win64 | zstd -T2 -3 -o libraries.tar.zst
+      - name: Transfer libraries to the next job
+        uses: actions/upload-artifact@v7
+        with:
+          name: internal-libraries
+          path: libraries.tar.zst
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  frameworks:
+    name: 2 · Qt, WebRTC and tde2e
+    needs: [source, libraries]
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env: *build_env
+    steps:
+      - *git_setup
+      - *checkout_source
+      - *python_setup
+      - *msvc_setup
+      - *prepare_source
+      - &download_base
+        name: Download libraries from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: internal-libraries
+          digest-mismatch: error
+      - &extract_base
+        name: Extract libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          zstd -dc libraries.tar.zst | tar -xf -
       - name: Restore static Qt
         uses: actions/cache/restore@v6
         id: qt
@@ -281,6 +332,46 @@ jobs:
         with:
           key: ${{ steps.media.outputs.cache-primary-key }}
           path: *media
+      - name: Pack frameworks for this workflow run
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --exclude=.git --exclude='*.obj' --exclude='*.pdb' \
+            -cf - Libraries/win64/Qt-* Libraries/win64/tg_owt Libraries/win64/tde2e | zstd -T2 -3 -o frameworks.tar.zst
+      - name: Transfer frameworks to the next job
+        uses: actions/upload-artifact@v7
+        with:
+          name: internal-frameworks
+          path: frameworks.tar.zst
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+
+  windows:
+    name: 3 · AyuGram Release x64 and portable ZIP
+    needs: [source, libraries, frameworks]
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env: *build_env
+    steps:
+      - *git_setup
+      - *checkout_source
+      - *python_setup
+      - *msvc_setup
+      - *prepare_source
+      - *download_base
+      - *extract_base
+      - name: Download frameworks from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: internal-frameworks
+          digest-mismatch: error
+      - name: Extract frameworks
+        shell: bash
+        run: |
+          set -euo pipefail
+          zstd -dc frameworks.tar.zst | tar -xf -
       - name: Verify that Qt ignores timestamps but preserves resource changes
         shell: pwsh
         run: |
