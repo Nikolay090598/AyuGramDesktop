@@ -345,8 +345,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tar --exclude=.git --exclude='*.obj' --exclude='*.pdb' \
-            -cf - Libraries/win64/Qt-* Libraries/win64/tg_owt Libraries/win64/tde2e | zstd -T2 -3 -o frameworks.tar.zst
+          # Installed static Qt exports standalone resource objects to CMake.
+          find Libraries/win64/Qt-* -type f -iname '*.obj' -exec sha256sum {} + > qt-objects.sha256
+          if [[ "$QT_STAGE" == qt_6.* && ! -s qt-objects.sha256 ]]; then
+            echo "::error::Static Qt 6 installation is missing its resource objects"
+            exit 1
+          fi
+          tar --exclude=.git --exclude='Libraries/win64/tg_owt/*.obj' \
+            --exclude='Libraries/win64/tde2e/*.obj' --exclude='*.pdb' \
+            -cf - qt-objects.sha256 Libraries/win64/Qt-* Libraries/win64/tg_owt Libraries/win64/tde2e | zstd -T2 -3 -o frameworks.tar.zst
       - name: Transfer frameworks to the next job
         uses: actions/upload-artifact@v7
         with:
@@ -382,6 +389,14 @@ jobs:
         run: |
           & "$env:ProgramFiles\Git\usr\bin\tar.exe" --use-compress-program=zstd -xf frameworks.tar.zst
           if ($LASTEXITCODE) { throw 'Framework extraction failed' }
+      - name: Check transferred Qt object files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f qt-objects.sha256
+          if [[ -s qt-objects.sha256 ]]; then
+            sha256sum --check qt-objects.sha256
+          fi
       - name: Verify that Qt ignores timestamps but preserves resource changes
         shell: pwsh
         run: |
