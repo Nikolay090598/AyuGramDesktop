@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.decide.outputs.sha }}
+      channel: ${{ steps.resolve.outputs.channel }}
       label: ${{ steps.resolve.outputs.label }}
       cache: ${{ steps.resolve.outputs.cache }}
     steps:
@@ -35,7 +36,6 @@ jobs:
         run: |
           set -euo pipefail
           ref=dev
-          label=dev
           cache=msvc1444-x64-v1
           if [[ "$CHANNEL" == stable ]]; then
             ref=$(gh api repos/AyuGram/AyuGramDesktop/releases/latest --jq .tag_name)
@@ -45,6 +45,16 @@ jobs:
           fi
           sha=$(gh api "repos/AyuGram/AyuGramDesktop/commits/$ref" --jq .sha)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$CHANNEL" == dev ]]; then
+            metadata=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/AyuGram/AyuGramDesktop/contents/Telegram/build/version?ref=$sha")
+            version=
+            while read -r field value; do
+              if [[ "$field" == AppVersionStr ]]; then version=${value%$'\r'}; fi
+            done <<< "$metadata"
+            [[ "$version" =~ ^[0-9]+([.][0-9]+)+$ ]] || { echo "::error::Invalid AppVersionStr"; exit 1; }
+            label="dev-v$version"
+          fi
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "label=$label" >> "$GITHUB_OUTPUT"
           echo "cache=$cache" >> "$GITHUB_OUTPUT"
           echo "Source [$label @$sha](https://github.com/AyuGram/AyuGramDesktop/commit/$sha)" >> "$GITHUB_STEP_SUMMARY"
@@ -61,6 +71,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           sha: ${{ steps.resolve.outputs.sha }}
+          label: ${{ steps.resolve.outputs.label }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
@@ -68,7 +79,11 @@ jobs:
               echo "Already built, skipping Windows" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
-            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=AyuGram-dev-x64-$sha" --jq '[.artifacts[] | select(.expired == false)] | length')
+            # Recognize existing downloads from before versioned dev filenames.
+            for name in "AyuGram-$label-x64-$sha" "AyuGram-dev-x64-$sha"; do
+              found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select(.expired == false)] | length')
+              if (( found > 0 )); then break; fi
+            done
             if (( found > 0 )); then
               echo "$sha" > .built-dev-sha
               echo "existing=true" >> "$GITHUB_OUTPUT"
@@ -599,7 +614,7 @@ jobs:
   remember:
     needs: [source, libraries, windows]
     if: >-
-      !cancelled() && needs.source.outputs.label == 'dev' &&
+      !cancelled() && needs.source.outputs.channel == 'dev' &&
       needs.libraries.result == 'success' &&
       (needs.libraries.outputs.fast == 'true' || needs.windows.result == 'success')
     runs-on: ubuntu-latest
