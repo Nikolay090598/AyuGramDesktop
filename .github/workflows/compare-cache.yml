@@ -31,6 +31,11 @@ jobs:
           from compression import zstd
           def index(root):
               return {p.name:p for p in Path(root).glob('?/?/*') if p.is_file()}
+          def source(p):
+              with zipfile.ZipFile(p) as z:
+                  if 'stdout' in z.namelist():
+                      return zstd.decompress(z.read('stdout')).split(b'\n',1)[0].strip()
+              return b''
           def obj(p,verbose=False):
               with zipfile.ZipFile(p) as z:
                   data={i.filename:zstd.decompress(z.read(i)) for i in z.infolist()}
@@ -50,6 +55,10 @@ jobs:
               n=name(data)
               print('NEW',n,len(data),re.findall(rb'qrc_[a-zA-Z0-9_]+\.cpp',data)[:1],flush=True)
               if n: names[n]=new[k]
+              else:
+                  unknown=source(new[k])
+                  current=data
+                  print('OTHER',unknown[:140], re.findall(rb'[A-Za-z0-9_]+\.cpp',data)[:4])
           start=int(datetime.datetime(2026,12,20,tzinfo=datetime.timezone.utc).timestamp()*1000)
           prefix=(start.to_bytes(8,'big'))[:4]
           def normalize(data):
@@ -70,6 +79,14 @@ jobs:
                   size,pos=struct.unpack_from('<II',d,off+16)
                   if pos and size: yield d[off:off+8].rstrip(b'\0'),d[pos:pos+size]
           for p in old.values():
+              if source(p)==unknown and unknown:
+                  prev=obj(p)
+                  print('MATCH', unknown[:140],len(prev),len(current))
+                  for (s,x),(_,y) in zip(sections(prev),sections(current)):
+                      if x!=y and s!=b'.chks64':
+                          ix=next((i for i,(u,v) in enumerate(zip(x,y)) if u!=v),0)
+                          print('DIFF',s,len(x),len(y),ix,x[max(0,ix-12):ix+16].hex(),y[max(0,ix-12):ix+16].hex())
+                  if prev==current: print('IDENTICAL object')
               d=obj(p)
               if not d or b'qrc_' not in d: continue
               n=name(d)
