@@ -1,0 +1,67 @@
+name: Identify sccache misses
+on:
+  push:
+    branches: [diagnostics/sccache-50612600202]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.14'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .sccache
+          key: msvc1444-x64-v1-b4ae06c3e4b9831027c863e5dbb0a70fe8b66404-50579811760-1
+          fail-on-cache-miss: true
+      - run: Rename-Item -LiteralPath .sccache -NewName before
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .sccache
+          key: msvc1444-x64-v1-b4ae06c3e4b9831027c863e5dbb0a70fe8b66404-50612600202-1
+          fail-on-cache-miss: true
+      - name: Compare object keys and Qt resource symbols
+        shell: python
+        run: |
+          from pathlib import Path
+          import zipfile, re, datetime
+          from compression import zstd
+          def index(root):
+              return {p.name:p for p in Path(root).glob('?/?/*') if p.is_file()}
+          def obj(p):
+              with zipfile.ZipFile(p) as z:
+                  return zstd.decompress(z.read(max(z.infolist(),key=lambda i:i.file_size)))
+          def name(data):
+              m=re.search(rb'qInitResources_([a-zA-Z0-9_]+)@',data)
+              return m[1].decode() if m else None
+          old,new=index('before'),index('.sccache')
+          delta=new.keys()-old.keys()
+          print('COUNTS',len(old),len(new),len(delta),len(old.keys()-new.keys()),flush=True)
+          names={}
+          for k in sorted(delta):
+              data=obj(new[k])
+              n=name(data)
+              print('NEW',n,len(data),re.findall(rb'qrc_[a-zA-Z0-9_]+\.cpp',data)[:1],flush=True)
+              if n: names[n]=new[k]
+          start=int(datetime.datetime(2026,12,20,tzinfo=datetime.timezone.utc).timestamp()*1000)
+          prefix=(start.to_bytes(8,'big'))[:4]
+          def normalize(data):
+              times=[]
+              def sub(m):
+                  t=int.from_bytes(m[0],'big')
+                  if start<=t<start+86400000:
+                      times.append(t)
+                      return bytes(8)
+                  return m[0]
+              return re.sub(re.escape(prefix)+rb'.{4}',sub,data,flags=re.S),times
+          for p in old.values():
+              d=obj(p)
+              n=name(d)
+              if n not in names: continue
+              x,t=normalize(d)
+              y,u=normalize(obj(names[n]))
+              print('PAIR',n,len(t),len(u),t[:1],u[:1], 'same after timestamp normalization', x==y,flush=True)
+          assert len(delta)==len(names)==23
