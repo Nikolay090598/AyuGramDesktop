@@ -219,6 +219,29 @@ jobs:
         with:
           key: ${{ steps.media.outputs.cache-primary-key }}
           path: *media
+      - name: Verify that Qt ignores timestamps but preserves resource changes
+        shell: pwsh
+        run: |
+          # Only normalize Qt resource metadata for the app, after library preparation.
+          $env:QT_RCC_SOURCE_DATE_OVERRIDE = '946684800'
+          "QT_RCC_SOURCE_DATE_OVERRIDE=$env:QT_RCC_SOURCE_DATE_OVERRIDE" >> $env:GITHUB_ENV
+          $qt = Join-Path 'Libraries/win64' ($env:QT_STAGE.Replace('qt_', 'Qt-'))
+          $rcc = (Get-ChildItem $qt -Filter rcc.exe -File -Recurse | Select-Object -First 1).FullName
+          if (!$rcc) { throw 'Qt resource compiler missing' }
+          $probe = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'rcc-check')
+          Set-Location $probe.FullName
+          Set-Content probe.qrc '<RCC><qresource prefix="/"><file>data.txt</file></qresource></RCC>' -Encoding ascii
+          function Get-ResourceHash([string]$value, [int]$year) {
+            Set-Content data.txt $value -Encoding ascii -NoNewline
+            (Get-Item data.txt).LastWriteTimeUtc = [datetime]::new($year, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            & $rcc --name probe -o probe.cpp probe.qrc
+            if ($LASTEXITCODE) { throw 'Qt resource compilation failed' }
+            return (Get-FileHash probe.cpp).Hash
+          }
+          $first = Get-ResourceHash 'abc' 2022
+          if ($first -ne (Get-ResourceHash 'abc' 2023)) { throw 'Timestamp changed Qt output' }
+          if ($first -eq (Get-ResourceHash 'xyz' 2023)) { throw 'Content change lost' }
+          Write-Host 'Qt resource check passed'
       - name: Read public build parameters from upstream instructions
         run: |
           $guide = Get-Content tdesktop/docs/building-win.md -Raw
