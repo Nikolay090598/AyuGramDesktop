@@ -104,6 +104,10 @@ jobs:
             # Legacy releases have tlottie instead of the combined Rust library.
             "QT5=true" >> $env:GITHUB_ENV
             "EXTRA_NATIVE=libde265 ada" >> $env:GITHUB_ENV
+            # Use the same MSYS2 tools and binary directory as current upstream.
+            $source = $source.Replace('2025-08-30/msys2-base-x86_64-20250830.sfx.exe', '2026-09-27/msys2-base-x86_64-20260927.sfx.exe')
+            $source = $source.Replace('mingw-w64-x86_64-', 'mingw-w64-ucrt-x86_64-')
+            $source = $source.Replace('mingw64', 'ucrt64')
             $source = $source -replace '(?m)^    msbuild -m dump_syms\.vcxproj .*$', '    rem Optional ATL symbol exporter skipped'
           } else {
             "EXTRA_NATIVE=qt6_windows7" >> $env:GITHUB_ENV
