@@ -10,7 +10,7 @@ on:
         default: dev
         options: [dev, stable]
   schedule:
-    - cron: '27 3 * * *'
+    - cron: '27 3,7,11,15,19,23 * * *'
 
 permissions:
   contents: read
@@ -23,7 +23,7 @@ jobs:
   source:
     runs-on: ubuntu-latest
     outputs:
-      sha: ${{ steps.resolve.outputs.sha }}
+      sha: ${{ steps.decide.outputs.sha }}
       label: ${{ steps.resolve.outputs.label }}
       cache: ${{ steps.resolve.outputs.cache }}
     steps:
@@ -48,14 +48,41 @@ jobs:
           echo "label=$label" >> "$GITHUB_OUTPUT"
           echo "cache=$cache" >> "$GITHUB_OUTPUT"
           echo "Source [$label @$sha](https://github.com/AyuGram/AyuGramDesktop/commit/$sha)" >> "$GITHUB_STEP_SUMMARY"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Look up a successful dev build beyond ZIP retention
+        if: github.event_name == 'schedule'
+        id: previous
+        uses: actions/cache/restore@v6
+        with:
+          key: built-dev-x64-v1-${{ steps.resolve.outputs.sha }}
+          path: .built-dev-sha
+      - name: Skip unchanged dev on schedule, always allow manual builds
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          sha: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            if [[ -f .built-dev-sha && "$(cat .built-dev-sha)" == "$sha" ]]; then
+              echo "Already built, skipping Windows" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
             found=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=AyuGram-dev-x64-$sha" --jq '[.artifacts[] | select(.expired == false)] | length')
             if (( found > 0 )); then
+              echo "$sha" > .built-dev-sha
+              echo "existing=true" >> "$GITHUB_OUTPUT"
               echo "Already built" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
           fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Remember existing dev artifact
+        if: steps.decide.outputs.existing == 'true'
+        uses: actions/cache/save@v6
+        with:
+          key: built-dev-x64-v1-${{ steps.resolve.outputs.sha }}
+          path: .built-dev-sha
 
   windows:
     needs: source
@@ -380,3 +407,17 @@ jobs:
             tdesktop/out/Release/modules/x64/d3d/d3dcompiler_47.dll
           if-no-files-found: error
           retention-days: 30
+
+  remember:
+    needs: [source, windows]
+    if: needs.source.outputs.label == 'dev' && needs.windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record dev commit only after successful upload
+        env:
+          SHA: ${{ needs.source.outputs.sha }}
+        run: echo "$SHA" > .built-dev-sha
+      - uses: actions/cache/save@v6
+        with:
+          key: built-dev-x64-v1-${{ needs.source.outputs.sha }}
+          path: .built-dev-sha
